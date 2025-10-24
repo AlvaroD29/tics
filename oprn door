@@ -1,0 +1,550 @@
+/*******************************************************
+ * Control de puerta por voz (Elechouse VR V3) + Servo
+ * - SoftwareSerial: D10 (RX), D11 (TX)
+ * - Consola serie: 115200 baudios, NL & CR
+ * - VR módulo: 9600 baudios
+ * Comandos de voz (IDs entrenados):
+ *   0 -> encender LEDs 5,7,12,13
+ *   1,2 -> abrir (servo 90°) + LEDs 5,7 ON
+ *   3,4 -> cerrar (servo 0°) + LEDs 12,13 ON
+ *******************************************************/
+#include <Arduino.h>
+#include <SoftwareSerial.h>
+#include <Servo.h>
+#include "VoiceRecognitionV3.h"
+
+/* ---------- Pines ---------- */
+#define VR_RX_PIN 10    // VR TXD -> D10 (RX por soft)
+#define VR_TX_PIN 11    // VR RXD -> D11 (TX por soft)
+#define SERVO_PIN 9
+#define LED_ABRIR_1 5   // encendido cuando abre
+#define LED_ABRIR_2 7
+#define LED_CERRAR_1 12 // encendido cuando cierra
+#define LED_CERRAR_2 13
+
+/* ---------- IDs de comandos ---------- */
+const uint8_t CMD_LEDS_ON   = 0; // enciende 5,7,12,13
+const uint8_t CMD_ABRIR_1   = 1; // abre
+const uint8_t CMD_ABRIR_2   = 2; // abre
+const uint8_t CMD_CERRAR_1  = 3; // cierra
+const uint8_t CMD_CERRAR_2  = 4; // cierra
+
+/* ---------- Instancias ---------- */
+VR myVR(VR_RX_PIN, VR_TX_PIN);
+Servo servoPuerta;
+
+/* ---------- Control suave del servo ---------- */
+const int OPEN_ANGLE  = 90;
+const int CLOSE_ANGLE = 0;
+const uint8_t STEP_DEG = 1;          // tamaño de paso
+const uint16_t STEP_INTERVAL = 15;   // ms entre pasos
+
+volatile int currentAngle = 0;
+volatile int targetAngle  = 0;
+volatile bool pendingClose = false;  // “cerrar” diferido tras alcanzar 90°
+unsigned long lastStepTime = 0;
+
+/* ---------- Buffers VR/Consola ---------- */
+uint8_t vrbuf[32];
+
+#define CMD_BUF_LEN 65
+uint8_t cmd[CMD_BUF_LEN];
+uint8_t cmd_cnt = 0;
+
+/* ---------- Prototipos ---------- */
+void initDoorController();
+void updateServo();
+void onVoiceCommand(uint8_t id);
+
+int  receiveCMD();
+int  checkCMD(int len);
+int  checkParaNum(int len);
+int  findPara(int len, int paraIndex, uint8_t **addr);
+int  compareCMD(uint8_t *p1 , uint8_t *p2, int len);
+
+int  cmdTrain(int len, int paraNum);
+int  cmdLoad(int len, int paraNum);
+int  cmdClear(int len, int paraNum);
+int  cmdRecord(int len, int paraNum);
+int  cmdVR(int len, int paraNum);
+int  cmdHelp(int len, int paraNum);
+
+void printSeperator();
+void printVR(uint8_t *buf);
+void printLoad(uint8_t *buf, uint8_t len);
+void printTrain(uint8_t *buf, uint8_t len);
+void printCheckRecognizer(uint8_t *buf);
+void printCheckRecord(uint8_t *buf, int num);
+void printCheckRecordAll(uint8_t *buf, int num);
+void printSignature(uint8_t *buf, int len);
+void printSystemSettings(uint8_t *buf, int len);
+void printHelp();
+
+/* ---------- Datos temporales para comandos ---------- */
+uint8_t buf[255];
+uint8_t records[7];
+uint8_t *paraAddr;
+
+/* ========= SETUP ========= */
+void setup() {
+  // Consola para el usuario
+  Serial.begin(115200);
+  delay(200);
+  Serial.println(F("\n[VR-Servo] Inicio"));
+
+  // Módulo de voz (la mayoría de VR3 usan 9600 por defecto)
+  myVR.begin(9600);
+
+  // I/O de actuadores
+  initDoorController();
+
+  // Intentar limpiar y cargar los 5 comandos
+  if (myVR.clear() == 0) {
+    Serial.println(F("[VR] clear() OK"));
+  } else {
+    Serial.println(F("[VR] Aviso: clear() sin confirmación (continuo)."));
+  }
+
+  const uint8_t toLoad[] = { CMD_LEDS_ON, CMD_ABRIR_1, CMD_ABRIR_2, CMD_CERRAR_1, CMD_CERRAR_2 };
+  uint8_t resp[16];
+  int ret = myVR.load((uint8_t*)toLoad, sizeof(toLoad), resp);
+  if (ret < 0) {
+    Serial.println(F("[VR] load() falló. Entrena primero con:"));
+    Serial.println(F("  train 0 1 2 3 4"));
+    Serial.println(F("luego:"));
+    Serial.println(F("  load 0 1 2 3 4"));
+  } else {
+    Serial.print(F("[VR] Registros cargados (exitosos): "));
+    if (ret > 0) Serial.println(resp[0], DEC); else Serial.println(F("0 (sin detalle)"));
+  }
+
+  printSeperator();
+  Serial.println(F("Consola (115200, NL & CR). Comandos: train, load, clear, record, vr, help"));
+  printSeperator();
+}
+
+/* ========= LOOP ========= */
+void loop() {
+  /* 1) Procesar comandos de consola (no bloqueante) */
+  int len = receiveCMD();
+  if (len > 0) {
+    if (!checkCMD(len)) {
+      int paraNum = checkParaNum(len);
+      // eco del comando
+      Serial.write(cmd, len);
+
+      // primer parámetro = nombre del comando
+      int nameLen = findPara(len, 1, &paraAddr);
+
+      // Lista y despacho
+      struct { const char* name; int (*fn)(int,int); int nlen; } table[] = {
+        { "train",  cmdTrain,  5 },
+        { "load",   cmdLoad,   4 },
+        { "clear",  cmdClear,  5 },
+        { "record", cmdRecord, 6 },
+        { "vr",     cmdVR,     2 },
+        { "help",   cmdHelp,   4 },
+      };
+      bool handled = false;
+      for (auto &e : table) {
+        if (nameLen == e.nlen && compareCMD(paraAddr, (uint8_t*)e.name, nameLen) == 0) {
+          if (e.fn(len, paraNum) != 0) {
+            printSeperator();
+            Serial.println(F("Command Format Error!"));
+            printSeperator();
+          }
+          handled = true;
+          break;
+        }
+      }
+      if (!handled) {
+        printSeperator();
+        Serial.println(F("Unknown command"));
+        printSeperator();
+      }
+    } else {
+      printSeperator();
+      Serial.println(F("Command format error"));
+      printSeperator();
+    }
+  }
+
+  /* 2) Intentar reconocer voz (rápido, no bloqueante) */
+  int r = myVR.recognize(vrbuf, 50);
+  if (r > 0) {
+    // vrbuf: [0]=group, [1]=record#, [2]=index, [3]=siglen, [4..] firma
+    uint8_t recID = vrbuf[1];
+    Serial.print(F("[VR] Reconocido ID=")); Serial.print(recID);
+    if (vrbuf[3] > 0) {
+      Serial.print(F("  sig=\""));
+      for (int i=0; i<vrbuf[3]; i++) Serial.write(vrbuf[4+i]);
+      Serial.print('"');
+    }
+    Serial.println();
+
+    onVoiceCommand(recID);
+  }
+
+  /* 3) Actualizar servo suavemente */
+  updateServo();
+}
+
+/* ========= LÓGICA DE ACTUADORES ========= */
+void initDoorController() {
+  pinMode(LED_ABRIR_1, OUTPUT);
+  pinMode(LED_ABRIR_2, OUTPUT);
+  pinMode(LED_CERRAR_1, OUTPUT);
+  pinMode(LED_CERRAR_2, OUTPUT);
+
+  digitalWrite(LED_ABRIR_1, LOW);
+  digitalWrite(LED_ABRIR_2, LOW);
+  digitalWrite(LED_CERRAR_1, LOW);
+  digitalWrite(LED_CERRAR_2, LOW);
+
+  servoPuerta.attach(SERVO_PIN);
+  currentAngle = CLOSE_ANGLE;
+  targetAngle  = CLOSE_ANGLE;
+  servoPuerta.write(CLOSE_ANGLE);
+  lastStepTime = millis();
+}
+
+void allLedsOff() {
+  digitalWrite(LED_ABRIR_1, LOW);
+  digitalWrite(LED_ABRIR_2, LOW);
+  digitalWrite(LED_CERRAR_1, LOW);
+  digitalWrite(LED_CERRAR_2, LOW);
+}
+
+void updateServo() {
+  unsigned long now = millis();
+  if (now - lastStepTime < STEP_INTERVAL) return;
+  lastStepTime = now;
+
+  if (currentAngle < targetAngle) {
+    currentAngle += STEP_DEG;
+    if (currentAngle > targetAngle) currentAngle = targetAngle;
+    servoPuerta.write(currentAngle);
+  } else if (currentAngle > targetAngle) {
+    currentAngle -= STEP_DEG;
+    if (currentAngle < targetAngle) currentAngle = targetAngle;
+    servoPuerta.write(currentAngle);
+  }
+
+  // si terminó de abrir y había un cierre pendiente, lánzalo
+  if (currentAngle == targetAngle) {
+    if (currentAngle == OPEN_ANGLE && pendingClose) {
+      // Cambia LEDs a "cerrando"
+      allLedsOff();
+      digitalWrite(LED_CERRAR_1, HIGH);
+      digitalWrite(LED_CERRAR_2, HIGH);
+
+      targetAngle = CLOSE_ANGLE;
+      pendingClose = false;
+    }
+  }
+}
+
+void onVoiceCommand(uint8_t id) {
+  if (id == CMD_LEDS_ON) {
+    digitalWrite(LED_ABRIR_1, HIGH);
+    digitalWrite(LED_ABRIR_2, HIGH);
+    digitalWrite(LED_CERRAR_1, HIGH);
+    digitalWrite(LED_CERRAR_2, HIGH);
+    Serial.println(F("[ACT] LEDs 5,7,12,13 encendidos."));
+    return;
+  }
+
+  if (id == CMD_ABRIR_1 || id == CMD_ABRIR_2) {
+    pendingClose = false;            // cancelar cierres pendientes
+    targetAngle  = OPEN_ANGLE;       // abrir
+    allLedsOff();
+    digitalWrite(LED_ABRIR_1, HIGH);
+    digitalWrite(LED_ABRIR_2, HIGH);
+    Serial.println(F("[ACT] Abrir: servo->90°, LEDs 5,7 ON"));
+    return;
+  }
+
+  if (id == CMD_CERRAR_1 || id == CMD_CERRAR_2) {
+    // Si aún no llegó a 90°, esperar a que termine de abrir y luego cerrar.
+    if (currentAngle < OPEN_ANGLE) {
+      pendingClose = true;
+      Serial.println(F("[ACT] Cerrar pedido: se ejecutará al llegar a 90°"));
+    } else {
+      // Cerrar directo
+      targetAngle = CLOSE_ANGLE;
+      pendingClose = false;
+      allLedsOff();
+      digitalWrite(LED_CERRAR_1, HIGH);
+      digitalWrite(LED_CERRAR_2, HIGH);
+      Serial.println(F("[ACT] Cerrar: servo->0°, LEDs 12,13 ON"));
+    }
+    return;
+  }
+
+  // Otros IDs: sin acción específica
+  Serial.println(F("[ACT] ID sin acción asignada."));
+}
+
+/* ========= Consola de comandos (train, load, clear, record, vr, help) ========= */
+
+void printSeperator() {
+  for (int i=0;i<60;i++) Serial.write('-');
+  Serial.println();
+}
+
+int receiveCMD() {
+  int ret, len;
+  static unsigned long t0 = 0;
+  while (Serial.available()) {
+    ret = Serial.read();
+    if (ret < 0) break;
+    t0 = millis();
+    if (ret == '\r') continue;     // ignorar CR
+    cmd[cmd_cnt++] = (uint8_t)ret; // acumular
+    if (ret == '\n') {             // fin de línea
+      len = cmd_cnt;
+      cmd_cnt = 0;
+      return len;
+    }
+    if (cmd_cnt >= CMD_BUF_LEN-1) {  // overflow -> reset
+      cmd_cnt = 0;
+      return -1;
+    }
+  }
+  // pequeña ventana por si el terminal envía lento
+  if (cmd_cnt && (millis() - t0 > 120)) { cmd_cnt = 0; return -1; }
+  return -1;
+}
+
+int checkCMD(int len) {
+  for (int i=0;i<len;i++) {
+    uint8_t c = cmd[i];
+    if ((c >= 0x20 && c <= 0x7E) || c==' ' || c=='\t' || c=='\n' || c=='\r') continue;
+    return -1;
+  }
+  return 0;
+}
+
+int checkParaNum(int len) {
+  int cnt=0;
+  for (int i=0;i<len;) {
+    while (i<len && (cmd[i]==' '||cmd[i]=='\t'||cmd[i]=='\r'||cmd[i]=='\n')) i++;
+    if (i>=len) break;
+    cnt++;
+    while (i<len && (cmd[i]!=' '&&cmd[i]!='\t'&&cmd[i]!='\r'&&cmd[i]!='\n')) i++;
+  }
+  return cnt;
+}
+
+int findPara(int len, int paraIndex, uint8_t **addr) {
+  int cnt=0, i=0, paraLen=0;
+  while (i<len) {
+    while (i<len && (cmd[i]==' '||cmd[i]=='\t'||cmd[i]=='\r'||cmd[i]=='\n')) i++;
+    if (i>=len) break;
+    cnt++;
+    int start = i;
+    while (i<len && (cmd[i]!=' '&&cmd[i]!='\t'&&cmd[i]!='\r'&&cmd[i]!='\n')) i++;
+    if (cnt == paraIndex) {
+      *addr = cmd + start;
+      paraLen = i - start;
+      return paraLen;
+    }
+  }
+  return -1;
+}
+
+int compareCMD(uint8_t *p1 , uint8_t *p2, int len) {
+  for (int i=0;i<len;i++) {
+    uint8_t a = p1[i], b = p2[i];
+    if (a>='A' && a<='Z') a += 32;
+    if (b>='A' && b<='Z') b += 32;
+    if (a!=b) return -1;
+  }
+  return 0;
+}
+
+/* ---- Handlers ---- */
+int cmdHelp(int len, int paraNum) {
+  if (paraNum != 1) return -1;
+  printSeperator(); printHelp(); printSeperator();
+  return 0;
+}
+
+int cmdTrain(int len, int paraNum) {
+  if (paraNum < 2 || paraNum > 8) return -1;
+  for (int i=2;i<=paraNum;i++) {
+    if (findPara(len, i, &paraAddr) <= 0) return -1;
+    records[i-2] = atoi((char*)paraAddr);
+  }
+  printSeperator();
+  int ret = myVR.train(records, paraNum-1, buf);
+  if (ret >= 0) printTrain(buf, ret);
+  else if (ret == -1) Serial.println(F("Train failed."));
+  else if (ret == -2) Serial.println(F("Train Timeout."));
+  printSeperator();
+  return 0;
+}
+
+int cmdLoad(int len, int paraNum) {
+  if (paraNum < 2 || paraNum > 8) return -1;
+  for (int i=2;i<=paraNum;i++) {
+    if (findPara(len, i, &paraAddr) <= 0) return -1;
+    records[i-2] = atoi((char*)paraAddr);
+  }
+  printSeperator();
+  int ret = myVR.load(records, paraNum-1, buf);
+  if (ret >= 0) printLoad(buf, ret);
+  else Serial.println(F("Load failed or timeout."));
+  printSeperator();
+  return 0;
+}
+
+int cmdClear(int len, int paraNum) {
+  if (paraNum != 1) return -1;
+  printSeperator();
+  if (myVR.clear() == 0) Serial.println(F("Recognizer cleared."));
+  else Serial.println(F("Clear failed or timeout."));
+  printSeperator();
+  return 0;
+}
+
+int cmdRecord(int len, int paraNum) {
+  printSeperator();
+  if (paraNum == 1) {
+    int ret = myVR.checkRecord(buf);
+    if (ret>=0) printCheckRecordAll(buf, ret);
+    else Serial.println(F("Check record failed or timeout."));
+  } else if (paraNum < 9) {
+    for (int i=2;i<=paraNum;i++) {
+      if (findPara(len, i, &paraAddr) <= 0) return -1;
+      records[i-2] = atoi((char*)paraAddr);
+    }
+    int ret = myVR.checkRecord(buf, records, paraNum-1);
+    if (ret>=0) printCheckRecord(buf, ret);
+    else Serial.println(F("Check record failed or timeout."));
+  } else {
+    Serial.println(F("Too many parameters."));
+  }
+  printSeperator();
+  return 0;
+}
+
+int cmdVR(int len, int paraNum) {
+  if (paraNum != 1) return -1;
+  int ret = myVR.checkRecognizer(buf);
+  printSeperator();
+  if (ret>0) printCheckRecognizer(buf);
+  else Serial.println(F("Check recognizer failed or timeout."));
+  printSeperator();
+  return 0;
+}
+
+/* ---- Prints auxiliares (idénticos al sample original, abreviados donde aplica) ---- */
+void printSignature(uint8_t *b, int l){
+  for (int i=0;i<l;i++){
+    if (b[i]>0x19 && b[i]<0x7F) Serial.write(b[i]);
+    else { Serial.print('['); Serial.print(b[i],HEX); Serial.print(']'); }
+  }
+}
+void printVR(uint8_t *b){
+  Serial.println(F("VR Index\tGroup\tRecordNum\tSignature"));
+  Serial.print(b[2],DEC); Serial.print(F("\t\t"));
+  if (b[0]==0xFF) Serial.print(F("NONE"));
+  else if (b[0]&0x80){ Serial.print(F("UG ")); Serial.print(b[0]&(~0x80),DEC); }
+  else { Serial.print(F("SG ")); Serial.print(b[0],DEC); }
+  Serial.print(F("\t")); Serial.print(b[1],DEC); Serial.print(F("\t\t"));
+  if (b[3]>0) printSignature(b+4,b[3]); else Serial.print(F("NONE"));
+  Serial.println();
+}
+void printSeperator(); // ya declarada arriba
+
+void printCheckRecognizer(uint8_t *b){
+  Serial.print(F("All voice records in recognizer: ")); Serial.println(b[8],DEC);
+  Serial.print(F("Valid voice records in recognizer: ")); Serial.println(b[0],DEC);
+  if (b[10]==0xFF) Serial.println(F("VR is not in group mode."));
+  else if (b[10]&0x80){ Serial.print(F("VR in user group: ")); Serial.println(b[10]&0x7F,DEC);}
+  else { Serial.print(F("VR in system group: ")); Serial.println(b[10],DEC); }
+  Serial.println(F("VR Index\tRecord\t\tComment"));
+  for (int i=0;i<7;i++){
+    Serial.print(i); Serial.print(F("\t\t"));
+    if (b[i+1]==0xFF) Serial.print((b[10]==0xFF)?F("Unloaded\tNONE"):F("Not Set\t\tNONE"));
+    else {
+      Serial.print(b[i+1]); Serial.print(F("\t\t"));
+      if (b[9]&(1<<i)) Serial.print(F("Valid")); else Serial.print(F("Untrained"));
+    }
+    Serial.println();
+  }
+}
+void printCheckRecord(uint8_t *b, int num){
+  Serial.print(F("Check ")); Serial.print(b[0]); Serial.println(F(" records."));
+  Serial.print(num); Serial.println((num>1)?F(" records trained."):F(" record trained."));
+  for (int i=0;i<b[0]*2;i+=2){
+    Serial.print(b[i+1]); Serial.print(F("\t-->\t"));
+    switch(b[i+2]){
+      case 0x01: Serial.print(F("Trained")); break;
+      case 0x00: Serial.print(F("Untrained")); break;
+      case 0xFF: Serial.print(F("Record value out of range")); break;
+      default:   Serial.print(F("Unknown Status")); break;
+    }
+    Serial.println();
+  }
+}
+void printCheckRecordAll(uint8_t *b, int num){
+  Serial.println(F("Check 255 records."));
+  Serial.print(num); Serial.println((num>1)?F(" records trained."):F(" record trained."));
+  for (int i=0;i<255;i++){
+    if (b[i]==0xF0) continue;
+    Serial.print(i); Serial.print(F("\t-->\t"));
+    switch(b[i]){
+      case 0x01: Serial.print(F("Trained")); break;
+      case 0x00: Serial.print(F("Untrained")); break;
+      case 0xFF: Serial.print(F("Record value out of range")); break;
+      default:   Serial.print(F("Unknown Status")); break;
+    }
+    Serial.println();
+  }
+}
+void printLoad(uint8_t *b, uint8_t l){
+  if (l==0){ Serial.println(F("Load Successfully.")); return; }
+  Serial.print(F("Load success: ")); Serial.println(b[0],DEC);
+  for (int i=0;i<l-1;i+=2){
+    Serial.print(F("Record ")); Serial.print(b[i+1]); Serial.print(F("\t"));
+    switch(b[i+2]){
+      case 0:    Serial.println(F("Loaded")); break;
+      case 0xFC: Serial.println(F("Record already in recognizer")); break;
+      case 0xFD: Serial.println(F("Recognizer full")); break;
+      case 0xFE: Serial.println(F("Record untrained")); break;
+      case 0xFF: Serial.println(F("Value out of range")); break;
+      default:   Serial.println(F("Unknown status")); break;
+    }
+  }
+}
+void printTrain(uint8_t *b, uint8_t l){
+  if (l==0){ Serial.println(F("Train Finish.")); return; }
+  Serial.print(F("Train success: ")); Serial.println(b[0],DEC);
+  for (int i=0;i<l-1;i+=2){
+    Serial.print(F("Record ")); Serial.print(b[i+1]); Serial.print(F("\t"));
+    switch(b[i+2]){
+      case 0:    Serial.println(F("Trained")); break;
+      case 0xFE: Serial.println(F("Train Time Out")); break;
+      case 0xFF: Serial.println(F("Value out of range")); break;
+      default:   Serial.print(F("Unknown status ")); Serial.println(b[i+2],HEX); break;
+    }
+  }
+}
+void printSystemSettings(uint8_t *b, int l){
+  (void)l;
+  Serial.print(F("Baud index: ")); Serial.println(b[0]);
+  Serial.print(F("IO Mode: ")); Serial.println(b[1]);
+}
+void printHelp() {
+  Serial.println(F("Comandos por Serial (115200, NL & CR):"));
+  Serial.println(F("  train r0 r1 ...        -> Entrena los IDs indicados (ej: train 0 1 2 3 4)"));
+  Serial.println(F("  load r0 r1 ...         -> Carga IDs al reconocedor"));
+  Serial.println(F("  clear                  -> Limpia reconocedor"));
+  Serial.println(F("  record                 -> Muestra estado de 0..254"));
+  Serial.println(F("  record r0 r1 ...       -> Muestra estado de esos IDs"));
+  Serial.println(F("  vr                     -> Estado del reconocedor"));
+  Serial.println(F("Notas: El modem VR está a 9600. El monitor serie a 115200, NL & CR."));
+  Serial.println(F("Voz: 0->LEDs(5,7,12,13); 1/2->abrir; 3/4->cerrar (con cierre diferido si aún abre)."));
+}
